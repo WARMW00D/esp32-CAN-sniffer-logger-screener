@@ -20,6 +20,25 @@
   (новое включение зажигания) — пауза REPLAY_SESSION_GAP_MS и отсчёт заново.
   Файлы-продолжения (CONTINUED) идут без паузы.
 
+  Режим CAN (v1.1.0, только для СТЕНДА): тумблер на GPIO12 (замкнут на GND)
+  переключает выход проигрывателя с BLE на шину CAN через модуль
+  WeAct CANFD (SIT1051/3). Тумблер разомкнут — BLE, как раньше.
+  Режим выбирается при включении; перекинули тумблер — плата сама перезагружается.
+  В режиме CAN BLE не запускается, проигрывание идёт по кругу сразу, без HUD и
+  без ACL: в шину уходят ВСЕ кадры лога, с теми же интервалами.
+    GPIO16 -> TX (модуль WeAct), GPIO13 <- RX (модуль WeAct)
+    GPIO12 — тумблер на GND (CAN), разомкнут — BLE.
+    GPIO12 — strapping-пин: тумблер только на GND, подтяжку к 3.3 В не ставить.
+    TX модуля подтянут к VIO, поэтому TX нельзя вешать на GPIO12 (не загрузится).
+  Подключение: модуль 5V -> 5V платы, VIO -> 3V3, G -> GND. Камеру снять —
+  GPIO16 (PSRAM) иначе занят. Вывод S модуля не трогать (на GND через 10 кОм,
+  передача включена). !!! Только для стенда: в машину не подключать. Терминаторы:
+  по 120 Ом на концах шины (при CAN_NO_ACK 0 ещё нужен узел с ACK), по терминатору 120 Ом на каждом конце (на модуле — ползунок ON).
+  ACK: по умолчанию CAN_NO_ACK 1 — передача без подтверждения (TWAI_MODE_NO_ACK,
+  одна попытка на кадр), второй узел с ACK не нужен: подходит и HUD в режиме
+  только приёма. CAN_NO_ACK 0 — обычный режим, ACK от другого узла обязателен.
+  Скорость шины — CAN_BITRATE (по умолчанию 500 кбит/с).
+
   Красный светодиод платы (GPIO33), один на всё — состояние по числу вспышек
   раз в секунду:
     1 вспышка  — ждём HUD (нет подписки или списка ACL);
@@ -57,8 +76,9 @@
 #include <algorithm>
 #include "esp_heap_caps.h"
 #include "src/lzma/LzmaDec.h"
+#include "driver/twai.h"
 
-#define FW_VERSION   "1.0.0"
+#define FW_VERSION   "1.3.1"
 #define FW_BUILD     __DATE__ " " __TIME__
 
 // ---------- Проигрывание ----------
@@ -68,9 +88,20 @@
 #define REPLAY_SESSION_GAP_MS   1000    // пауза между сессиями (маркер BOOT)
 #define REPLAY_MAX_LAG_MS       500     // отстали больше — догоняем не пачкой, а сдвигом
 
+// ---------- Выход в CAN (стенд) ----------
+#define CAN_MODE_PIN    12      // замкнут на GND — CAN, разомкнут — BLE (strapping: только на GND!)
+#define CAN_TX_PIN      16      // -> TX модуля WeAct (камера снята, PSRAM Disabled)
+#define CAN_RX_PIN      13      // <- RX модуля WeAct
+#define CAN_NO_ACK      1       // 1 — не требовать ACK (HUD слушает без подтверждения или шина без других узлов); 0 — обычный режим
+#define CAN_TEST_FRAME  1       // 1 — если проигрывание не идёт (нет карты/файлов), слать тестовый кадр 0x123 каждые 100 мс
+#define CAN_BITRATE     500000  // 1000000 / 800000 / 500000 / 250000 / 125000 / 100000 / 50000
+
 // ---------- Пины платы AI-Thinker ESP32-CAM ----------
 // SD_MMC на ESP32-CAM — фиксированные пины (CLK14, CMD15, D0=GPIO2), 1-битный режим
 #define STATUS_LED_PIN  33      // красный светодиод платы, включается LOW
+#define RGB_LED_PIN     4       // адресуемый RGB-светодиод (WS2812) — УКАЗАТЬ СВОЙ ПИН
+#define RGB_BRIGHT      40      // яркость 0..255
+#define RGB_ENABLED     1       // 0 — выключить RGB (для проверки причины перезагрузок)
 
 // ---------- BLE: как у сниффера ----------
 #define BLE_NAME          "S3-CAN-Sniffer"   // HUD ищет это имя — менять не нужно
@@ -250,7 +281,65 @@ volatile bool     sdOk = false, filesOk = false, playing = false;
 volatile uint32_t framesPlayed = 0;
 String            curFile;
 
-bool hudReady() { return framesSubscribed && aclCur->n > 0; }
+static bool canMode = false;           // фактический режим
+static bool canSwitchAtBoot = false;  // положение тумблера при включении           // true — выход в CAN (по тумблеру при включении)
+static uint32_t canTxOk = 0, canTxFail = 0;
+bool hudReady() { return canMode || (framesSubscribed && aclCur->n > 0); }
+
+// Отправка кадра из лога в шину (только режим CAN)
+static void canSend(const RpFrame& fr) {
+  twai_message_t m = {};
+  m.identifier = fr.id;
+  m.extd = fr.ext ? 1 : 0;
+  m.rtr = fr.rtr ? 1 : 0;
+#if CAN_NO_ACK
+  m.ss = 1;      // одна попытка, без повторов
+  m.self = 1;    // требование режима NO_ACK; свои кадры приходят в приём — их сливает canService()
+#endif
+  m.data_length_code = fr.dlc > 8 ? 8 : fr.dlc;
+  if (!fr.rtr) memcpy(m.data, fr.data, m.data_length_code);
+  esp_err_t e = twai_transmit(&m, pdMS_TO_TICKS(20));
+  if (e == ESP_OK) { canTxOk++; lastBleSendMs = millis(); }
+  else canTxFail++;
+  static uint8_t shown = 0;                    // подробно — только первые кадры и первые ошибки
+  if (shown < 10 || (e != ESP_OK && shown < 30)) {
+    shown++;
+    Serial.printf("[CAN TX] id=0x%03lX %s dlc=%u -> %s\n", (unsigned long)fr.id, fr.ext ? "ext" : "std",
+                  (unsigned)m.data_length_code, e == ESP_OK ? "в очередь" : esp_err_to_name(e));
+  }
+}
+
+static bool canSetup() {
+  // Тайминг задан вручную (макросы TWAI_TIMING_CONFIG_* есть не во всех версиях ядра).
+  // APB = 80 МГц, 20 tq на бит, точка выборки 80 %.
+  twai_timing_config_t t = {};
+  t.tseg_1 = 15; t.tseg_2 = 4; t.sjw = 3; t.triple_sampling = false;
+  switch (CAN_BITRATE) {
+    case 1000000: t.brp = 4;  break;
+    case 250000:  t.brp = 16; break;
+    case 125000:  t.brp = 32; break;
+    case 100000:  t.brp = 40; break;
+    case 50000:   t.brp = 80; break;
+    default:      t.brp = 8;  break;   // 500 кбит/с
+  }
+  twai_general_config_t g = TWAI_GENERAL_CONFIG_DEFAULT((gpio_num_t)CAN_TX_PIN, (gpio_num_t)CAN_RX_PIN, CAN_NO_ACK ? TWAI_MODE_NO_ACK : TWAI_MODE_NORMAL);
+  g.tx_queue_len = 32;
+  g.alerts_enabled = TWAI_ALERT_BUS_OFF | TWAI_ALERT_BUS_RECOVERED;
+  twai_filter_config_t f = TWAI_FILTER_CONFIG_ACCEPT_ALL();
+  if (twai_driver_install(&g, &t, &f) != ESP_OK) return false;
+  return twai_start() == ESP_OK;
+}
+
+// Раз в 100 мс: восстановление после bus-off
+static void canService() {
+  twai_message_t drop;
+  while (twai_receive(&drop, 0) == ESP_OK) {}   // свои кадры (self) и чужие — не нужны
+  uint32_t a;
+  while (twai_read_alerts(&a, 0) == ESP_OK) {
+    if (a & TWAI_ALERT_BUS_OFF) { Serial.println("CAN: bus-off — восстановление"); twai_initiate_recovery(); }
+    if (a & TWAI_ALERT_BUS_RECOVERED) { Serial.println("CAN: шина восстановлена"); twai_start(); }
+  }
+}
 
 void aclProcessFrame(uint32_t id, bool ext, bool rtr, uint8_t dlc, const uint8_t* data) {
   AclSet* set = aclCur;
@@ -676,7 +765,7 @@ void playTask(void*) {
         int32_t late = (int32_t)(millis() - target);
         if (late > REPLAY_MAX_LAG_MS) baseReal += late;
 
-        aclProcessFrame(fr.id, fr.ext, fr.rtr, fr.dlc, fr.data);
+        if (canMode) canSend(fr); else aclProcessFrame(fr.id, fr.ext, fr.rtr, fr.dlc, fr.data);
         framesPlayed++;
       }
       if (reader.wasTruncated()) Serial.printf("  (файл оборван — проигран до места обрыва)\n");
@@ -697,7 +786,15 @@ void playTask(void*) {
 // =====================================================================
 // Светодиод состояния
 // =====================================================================
-static inline void led(bool on) { digitalWrite(STATUS_LED_PIN, on ? LOW : HIGH); }   // активный уровень LOW
+// Цвет RGB: CAN — зелёный, BLE — синий, нет карты/файлов — красный, сброс сопряжений — жёлтый
+static uint8_t ledR = 0, ledG = 0, ledB = 0;
+static inline void ledColor(uint8_t r, uint8_t g, uint8_t b) { ledR = r; ledG = g; ledB = b; }
+static inline void led(bool on) {
+  digitalWrite(STATUS_LED_PIN, on ? LOW : HIGH);          // красный светодиод платы, активный уровень LOW
+#if RGB_ENABLED
+  neopixelWrite(RGB_LED_PIN, on ? ledR * RGB_BRIGHT / 255 : 0, on ? ledG * RGB_BRIGHT / 255 : 0, on ? ledB * RGB_BRIGHT / 255 : 0);
+#endif
+}
 
 static void ledFlashes(int n) {                      // n вспышек по 80 мс
   for (int k = 0; k < n; k++) { led(true); vTaskDelay(pdMS_TO_TICKS(80)); led(false); vTaskDelay(pdMS_TO_TICKS(120)); }
@@ -710,15 +807,18 @@ void ledTask(void*) {
     // Сброс сопряжений BLE: очень частое мигание, пока держите IO0; после сброса — 1 с горит
     if (bleResetHolding || (bleResetDoneAt && millis() - bleResetDoneAt < 1500)) {
       bool done = !bleResetHolding;
+      ledColor(255, 160, 0);
       led(true);  vTaskDelay(pdMS_TO_TICKS(done ? 400 : 40));
       led(false); vTaskDelay(pdMS_TO_TICKS(done ? 100 : 40));
       continue;
     }
     if (!sdOk || !filesOk) {                          // нет SD или файлов: частое мигание
+      ledColor(255, 0, 0);
       led(true);  vTaskDelay(pdMS_TO_TICKS(100));
       led(false); vTaskDelay(pdMS_TO_TICKS(100));
       continue;
     }
+    if (canMode) ledColor(0, 255, 0); else ledColor(0, 0, 255);
     int n = !hudReady() ? 1 : (playing && millis() - lastBleSendMs < 1000) ? 3 : 2;
     ledFlashes(n);
     vTaskDelay(pdMS_TO_TICKS(1000 - n * 200));
@@ -731,21 +831,73 @@ void setup() {
   Serial.begin(115200);
   delay(300);
   Serial.printf("\n=== ESP32-CAM CAN Replay %s (сборка %s) ===\n", FW_VERSION, FW_BUILD);
+  { static const char* rn[] = {"?","POWERON","EXT","SW","PANIC","INT_WDT","TASK_WDT","WDT","DEEPSLEEP","BROWNOUT","SDIO"};
+    int r = (int)esp_reset_reason();
+    Serial.printf("Причина сброса: %s (%d), свободно heap %u\n", r < 11 ? rn[r] : "?", r, (unsigned)ESP.getFreeHeap()); }
 
   sdOk = SD_MMC.begin("/sdcard", true, false, SDMMC_FREQ_DEFAULT);
   if (!sdOk) Serial.println("SD-карта не смонтирована!");
   else buildPlaylist();
 
-  setupBLE();
+  pinMode(CAN_MODE_PIN, INPUT_PULLUP);
+  delay(5);
+  canSwitchAtBoot = digitalRead(CAN_MODE_PIN) == LOW;
+  canMode = canSwitchAtBoot;
+  Serial.printf("PSRAM: %s\n", psramFound() ? "ВКЛЮЧЁН" : "выключен");
+  if (canMode && psramFound()) {
+    Serial.println("!!! CAN невозможен: GPIO16 (TX) = линия выбора PSRAM. В Arduino IDE: Инструменты -> PSRAM -> Disabled, прошить заново.");
+    Serial.println("!!! Продолжаю в режиме BLE, чтобы не упасть.");
+    canMode = false;
+  }
+  if (canMode) {
+    if (canSetup()) Serial.printf("Режим CAN: вывод в шину, %u кбит/с (TX GPIO%d, RX GPIO%d). BLE выключен.\n",
+                                  (unsigned)(CAN_BITRATE / 1000), CAN_TX_PIN, CAN_RX_PIN);
+    else { Serial.println("CAN: драйвер не запустился — переход в режим BLE"); canMode = false; }
+  }
+  if (!canMode) setupBLE();
   xTaskCreatePinnedToCore(playTask, "play", 8192, NULL, 1, NULL, 1);
   xTaskCreatePinnedToCore(ledTask, "led", 3072, NULL, 1, NULL, 0);
 }
 
 void loop() {
-  static uint32_t last = 0, lastPlayed = 0, lastSent = 0;
+  static uint32_t last = 0, lastPlayed = 0, lastSent = 0, swSince = 0;
+  // Тумблер перекинули — перезагрузка в нужный режим
+  if ((digitalRead(CAN_MODE_PIN) == LOW) != canSwitchAtBoot) {
+    if (!swSince) swSince = millis();
+    else if (millis() - swSince > 500) { Serial.println("Тумблер изменён — перезагрузка"); delay(100); ESP.restart(); }
+  } else swSince = 0;
+  if (canMode) {
+    canService();
+#if CAN_TEST_FRAME
+    static uint32_t lastTest = 0; static uint8_t cnt = 0;
+    if (!playing && millis() - lastTest >= 100) {      // нет проигрывания — шина всё равно не молчит
+      lastTest = millis();
+      RpFrame t = {}; t.id = 0x123; t.ext = false; t.rtr = false; t.dlc = 8;
+      t.data[0] = 0xAA; t.data[1] = cnt++; t.data[7] = 0x55;
+      canSend(t);
+    }
+#endif
+    static uint32_t lastInfo = 0;
+    if (millis() - lastInfo >= 5000) {                 // состояние контроллера
+      lastInfo = millis();
+      twai_status_info_t si;
+      if (twai_get_status_info(&si) == ESP_OK) {
+        const char* st = si.state == TWAI_STATE_RUNNING ? "RUNNING" : si.state == TWAI_STATE_BUS_OFF ? "BUS_OFF" :
+                         si.state == TWAI_STATE_RECOVERING ? "RECOVERING" : "STOPPED";
+        Serial.printf("[CAN] %s TEC=%lu REC=%lu очередь TX=%lu ушло=%lu не ушло=%lu потерь арбитража=%lu ошибок шины=%lu | SD=%d файлы=%d играет=%d\n",
+                      st, (unsigned long)si.tx_error_counter, (unsigned long)si.rx_error_counter,
+                      (unsigned long)si.msgs_to_tx, (unsigned long)canTxOk, (unsigned long)canTxFail,
+                      (unsigned long)si.arb_lost_count, (unsigned long)si.bus_error_count,
+                      (int)sdOk, (int)filesOk, (int)playing);
+      }
+    }
+  }
   if (millis() - last >= 10000) {
     uint32_t p = framesPlayed, s = bleSentTotal;
-    if (playing)
+    if (playing && canMode)
+      Serial.printf("[STAT] %s: кадров из лога %.0f/с, в шину %lu, не ушло %lu\n",
+                    curFile.c_str(), (p - lastPlayed) / 10.0f, (unsigned long)canTxOk, (unsigned long)canTxFail);
+    else if (playing)
       Serial.printf("[STAT] %s: кадров из лога %.0f/с, отправлено по BLE %.0f/с, потеряно %lu\n",
                     curFile.c_str(), (p - lastPlayed) / 10.0f, (s - lastSent) / 10.0f,
                     (unsigned long)bleDroppedTotal);
