@@ -20,6 +20,13 @@
   (новое включение зажигания) — пауза REPLAY_SESSION_GAP_MS и отсчёт заново.
   Файлы-продолжения (CONTINUED) идут без паузы.
 
+  CAN (только стенд): короткое нажатие BOOT после загрузки при отсутствии BLE
+  запускает CAN с начала; повторное нажатие останавливает. Подключение BLE
+  отменяет CAN; удержание BOOT 5 с сохраняет функцию сброса сопряжений.
+  GPIO4 TX -> TXD трансивера, GPIO5 RX <- RXD, общий GND. CANH/CANL только
+  через трансивер, 120 Ом на каждом конце стендовой шины. 500 кбит/с, NO_ACK.
+  Фиолетовый одиночный импульс — режим CAN.
+
   Светодиод WS2812 (GPIO48), вспышка раз в секунду:
     синий   — ждём HUD (нет подписки или списка ACL);
     зелёный — идёт проигрывание (+ белая вспышка, если кадры уходят по BLE);
@@ -48,8 +55,13 @@
 #include <algorithm>
 #include "esp_heap_caps.h"
 #include "src/lzma/LzmaDec.h"
+#include "driver/twai.h"
 
-#define FW_VERSION   "1.1.0"
+#define FW_VERSION   "1.2.0"
+#define CAN_TX_PIN 4
+#define CAN_RX_PIN 5
+#define CAN_NO_ACK 1
+#define CAN_BITRATE 500000
 #define FW_BUILD     __DATE__ " " __TIME__
 
 // ---------- Проигрывание ----------
@@ -202,6 +214,8 @@ static void bleSecurityWatchdog() {
 }
 
 // Отдельная задача: кнопка BOOT и сторожевой таймер сопряжения
+static volatile bool canRequested = false;
+static volatile bool canMode = false;
 static void bleResetTask(void*) {
   pinMode(BLE_RESET_PIN, INPUT_PULLUP);
   uint32_t t0 = 0;
@@ -212,11 +226,12 @@ static void bleResetTask(void*) {
       bleResetHolding = held >= 500;                 // короче 0.5 с — не считаем
       if (held >= BLE_RESET_HOLD_MS) {
         bleResetHolding = false;
-        bleDoResetPairings();
+        if (BLE_SECURE) bleDoResetPairings();
         while (digitalRead(BLE_RESET_PIN) == LOW) vTaskDelay(pdMS_TO_TICKS(50));   // ждём отпускания
         t0 = 0;
       }
     } else {
+      if (t0 && millis() - t0 >= 50 && millis() - t0 < 500 && bleConnHandle == 0xFFFF) canRequested = !canRequested;
       t0 = 0;
       bleResetHolding = false;
     }
@@ -234,7 +249,6 @@ static void bleSecuritySetup() {
   NimBLEDevice::setSecurityRespKey(BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID);
   Serial.printf("BLE: защита включена (код доступа), запомнено клиентов: %d из %d\n",
                 NimBLEDevice::getNumBonds(), BLE_MAX_BONDS);
-  xTaskCreatePinnedToCore(bleResetTask, "bleReset", 3072, NULL, 1, NULL, 1);
 #else
   Serial.println("BLE: защита ВЫКЛЮЧЕНА (BLE_PASSKEY 0 в secrets.h) — доступ открыт всем");
 #endif
@@ -246,6 +260,67 @@ volatile uint32_t framesPlayed = 0;
 String            curFile;
 
 bool hudReady() { return framesSubscribed && aclCur->n > 0; }
+static uint32_t canTxOk = 0, canTxFail = 0;
+static void canSend(const RpFrame& fr) {
+  twai_message_t m = {};
+  m.identifier = fr.id;
+  m.extd = fr.ext ? 1 : 0;
+  m.rtr = fr.rtr ? 1 : 0;
+#if CAN_NO_ACK
+  m.ss = 1;      // одна попытка, без повторов
+  m.self = 1;    // требование режима NO_ACK; свои кадры приходят в приём — их сливает canService()
+#endif
+  m.data_length_code = fr.dlc > 8 ? 8 : fr.dlc;
+  if (!fr.rtr) memcpy(m.data, fr.data, m.data_length_code);
+  esp_err_t e = twai_transmit(&m, pdMS_TO_TICKS(20));
+  if (e == ESP_OK) { canTxOk++;  }
+  else canTxFail++;
+  static uint8_t shown = 0;                    // подробно — только первые кадры и первые ошибки
+  if (shown < 10 || (e != ESP_OK && shown < 30)) {
+    shown++;
+    Serial.printf("[CAN TX] id=0x%03lX %s dlc=%u -> %s\n", (unsigned long)fr.id, fr.ext ? "ext" : "std",
+                  (unsigned)m.data_length_code, e == ESP_OK ? "в очередь" : esp_err_to_name(e));
+  }
+}
+
+static bool canSetup() {
+  // Тайминг задан вручную (макросы TWAI_TIMING_CONFIG_* есть не во всех версиях ядра).
+  // APB = 80 МГц, 20 tq на бит, точка выборки 80 %.
+  twai_timing_config_t t = {};
+  t.tseg_1 = 15; t.tseg_2 = 4; t.sjw = 3; t.triple_sampling = false;
+  switch (CAN_BITRATE) {
+    case 1000000: t.brp = 4;  break;
+    case 250000:  t.brp = 16; break;
+    case 125000:  t.brp = 32; break;
+    case 100000:  t.brp = 40; break;
+    case 50000:   t.brp = 80; break;
+    default:      t.brp = 8;  break;   // 500 кбит/с
+  }
+  twai_general_config_t g = TWAI_GENERAL_CONFIG_DEFAULT((gpio_num_t)CAN_TX_PIN, (gpio_num_t)CAN_RX_PIN, CAN_NO_ACK ? TWAI_MODE_NO_ACK : TWAI_MODE_NORMAL);
+  g.tx_queue_len = 32;
+  g.alerts_enabled = TWAI_ALERT_BUS_OFF | TWAI_ALERT_BUS_RECOVERED;
+  twai_filter_config_t f = TWAI_FILTER_CONFIG_ACCEPT_ALL();
+  if (twai_driver_install(&g, &t, &f) != ESP_OK) return false;
+  if (twai_start() == ESP_OK) return true;
+  twai_driver_uninstall();
+  return false;
+}
+
+// Раз в 100 мс: восстановление после bus-off
+static void canService() {
+  twai_message_t drop;
+  for (int i = 0; i < 64 && twai_receive(&drop, 0) == ESP_OK; ++i) {}   // свои кадры (self) и чужие — не нужны
+  uint32_t a;
+  if (twai_read_alerts(&a, 0) == ESP_OK) {
+    if (a & TWAI_ALERT_BUS_OFF) { Serial.println("CAN: bus-off — восстановление"); twai_initiate_recovery(); }
+    if (a & TWAI_ALERT_BUS_RECOVERED) { Serial.println("CAN: шина восстановлена"); twai_start(); }
+  }
+}
+
+
+static bool canWanted() { return canRequested && bleConnHandle == 0xFFFF; }
+static bool replayReady() { return canMode ? canWanted() : (!canWanted() && hudReady()); }
+
 
 void aclProcessFrame(uint32_t id, bool ext, bool rtr, uint8_t dlc, const uint8_t* data) {
   AclSet* set = aclCur;
@@ -325,6 +400,7 @@ class ServerCallbacks : public NimBLEServerCallbacks {
       return;
     }
     bleConnHandle = connInfo.getConnHandle();
+    canRequested = false;
     bleConnAt = millis();
     bleLinkSecure = false;
     bleConnFailCounted = false;
@@ -623,7 +699,19 @@ LogReader<File> reader;
 void playTask(void*) {
   static char line[160];
   for (;;) {
-    if (!hudReady() || !filesOk) { playing = false; vTaskDelay(pdMS_TO_TICKS(50)); continue; }
+    if (canMode && !canWanted()) {
+      twai_stop();
+      if (twai_driver_uninstall() != ESP_OK) {
+        vTaskDelay(pdMS_TO_TICKS(20)); continue;
+      }
+      canMode = false;
+    }
+    if (!canMode && canWanted()) {
+      if (filesOk && canSetup()) canMode = true;
+      else { canRequested = false; Serial.println("CAN: не удалось начать"); }
+    }
+    if (canMode) canService();
+    if (!replayReady() || !filesOk) { playing = false; vTaskDelay(pdMS_TO_TICKS(50)); continue; }
 
     uint32_t gen = aclGeneration;
     bool restart = false;
@@ -645,7 +733,7 @@ void playTask(void*) {
 
       RpFrame fr;
       while (reader.readLine(line, sizeof(line))) {
-        if (!hudReady() || aclGeneration != gen) { restart = true; break; }
+        if (!replayReady() || (!canMode && aclGeneration != gen)) { restart = true; break; }
         int k = parseLine(line, fr);
         if (k == 2) { sessionBreak = true; continue; }
         if (k != 1) continue;
@@ -663,15 +751,18 @@ void playTask(void*) {
         for (;;) {
           int32_t wait = (int32_t)(target - millis());
           if (wait <= 0) break;
-          vTaskDelay(pdMS_TO_TICKS(wait > 20 ? 20 : wait));
-          if (!hudReady() || aclGeneration != gen) { restart = true; break; }
+          vTaskDelay(pdMS_TO_TICKS(wait > 20 ? 20 : wait) + 1);
+          if (canMode) canService();
+          if (!replayReady() || (!canMode && aclGeneration != gen)) { restart = true; break; }
         }
         if (restart) break;
         // Сильно отстали (медленная карта/BLE) — сдвигаем шкалу, не шлём пачкой
         int32_t late = (int32_t)(millis() - target);
         if (late > REPLAY_MAX_LAG_MS) baseReal += late;
 
-        aclProcessFrame(fr.id, fr.ext, fr.rtr, fr.dlc, fr.data);
+        if (!replayReady() || (!canMode && aclGeneration != gen)) { restart = true; break; }
+        if (canMode) { canService(); canSend(fr); }
+        else aclProcessFrame(fr.id, fr.ext, fr.rtr, fr.dlc, fr.data);
         framesPlayed++;
       }
       if (reader.wasTruncated()) Serial.printf("  (файл оборван — проигран до места обрыва)\n");
@@ -683,7 +774,7 @@ void playTask(void*) {
       Serial.println("Проигрывание: конец списка");
       if (!REPLAY_LOOP) {
         playing = false;
-        while (hudReady() && aclGeneration == gen) vTaskDelay(pdMS_TO_TICKS(200));
+        while (replayReady() && (canMode || aclGeneration == gen)) { if (canMode) canService(); vTaskDelay(pdMS_TO_TICKS(200)); }
       }
     }
   }
@@ -705,6 +796,7 @@ void ledTask(void*) {
       continue;
     }
     if (!sdOk || !filesOk)   rgbLedWrite(RGB_LED_PIN, B, 0, 0);   // красный
+    else if (canMode) rgbLedWrite(RGB_LED_PIN, B, 0, B);
     else if (!hudReady())    rgbLedWrite(RGB_LED_PIN, 0, 0, B);   // синий
     else                     rgbLedWrite(RGB_LED_PIN, 0, B, 0);   // зелёный
     vTaskDelay(pdMS_TO_TICKS(80));
@@ -734,6 +826,7 @@ void setup() {
   else buildPlaylist();
 
   setupBLE();
+  xTaskCreatePinnedToCore(bleResetTask, "bleReset", 3072, NULL, 1, NULL, 1);
   xTaskCreatePinnedToCore(playTask, "play", 8192, NULL, 1, NULL, 1);
   xTaskCreatePinnedToCore(ledTask, "led", 3072, NULL, 1, NULL, 0);
 }
@@ -742,7 +835,8 @@ void loop() {
   static uint32_t last = 0, lastPlayed = 0, lastSent = 0;
   if (millis() - last >= 10000) {
     uint32_t p = framesPlayed, s = bleSentTotal;
-    if (playing)
+    if (playing && canMode) Serial.printf("[CAN] queued=%lu failed=%lu\n", (unsigned long)canTxOk, (unsigned long)canTxFail);
+    else if (playing)
       Serial.printf("[STAT] %s: кадров из лога %.0f/с, отправлено по BLE %.0f/с, потеряно %lu\n",
                     curFile.c_str(), (p - lastPlayed) / 10.0f, (s - lastSent) / 10.0f,
                     (unsigned long)bleDroppedTotal);
